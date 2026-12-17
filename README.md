@@ -19,6 +19,14 @@ provisioning. Signed and encrypted images are separate, opt-in profiles.
 
 ---
 
+## RF Configuration
+
+See the [Wi-Fi power and bench guide](target/linux/mediatek/rf/ews276-fit/README.md).\
+The tools described in the
+[factory calibration guide](target/linux/mediatek/rf/ews276-fit/calibration.md).
+
+---
+
 ## Build
 
 | Profile | Status and purpose |
