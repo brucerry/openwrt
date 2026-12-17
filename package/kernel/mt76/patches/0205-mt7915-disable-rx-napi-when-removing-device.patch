@@ -1,0 +1,28 @@
+From: Nicolas Cavallari <nicolas.cavallari@green-communications.fr>
+Subject: [PATCH] wifi: mt76: mt7915: disable rx napi when removing device
+
+Backport upstream commit 916c484d29d82f45c281da2786fcd6a1284430ce.
+Quiesce the mt7915 RX NAPI instances before hardware teardown. This
+fixes the page pool warning when mt7915e is unbound for calibration
+readback on MT7986 and also covers the probe failure cleanup path.
+
+Link: https://patch.msgid.link/20260810154923.32546-1-nicolas.cavallari@green-communications.fr
+Signed-off-by: Nicolas Cavallari <nicolas.cavallari@green-communications.fr>
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+---
+diff --git a/mt7915/init.c b/mt7915/init.c
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1212,6 +1212,12 @@
+ 
+ static void mt7915_stop_hardware(struct mt7915_dev *dev)
+ {
++	int i;
++
++	mt76_for_each_q_rx(&dev->mt76, i) {
++		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
++			napi_disable(&dev->mt76.napi[i]);
++	}
+ 	mt7915_mcu_exit(dev);
+ 	mt76_connac2_tx_token_put(&dev->mt76);
+ 	mt7915_dma_cleanup(dev);
