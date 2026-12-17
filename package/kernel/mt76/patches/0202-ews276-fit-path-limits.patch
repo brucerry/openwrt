@@ -1,0 +1,40 @@
+Subject: [PATCH] mt76: match EWS276-FIT power limits to TX chain order
+
+EWS276-FIT supplies a padded 1T1ss slot for beamforming groups that omit
+it on the wire. Keep path ceilings indexed by their actual TX chains and
+accept a configured OFDM path ceiling of 0 dBm.
+
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -425,6 +425,7 @@
+ 		 * include 1T1ss.
+ 		 */
+ 		if (!is_mt799x(dev) && type == MT76_SKU_BACKOFF &&
++		    !of_property_read_bool(dev->dev->of_node, "emplus,rf-power-limits") &&
+ 		    i > connac2_backoff_ru_idx)
+ 			type = MT76_SKU_BACKOFF_BF_OFFSET;
+ 
+@@ -522,7 +523,8 @@
+ 	val = mt76_get_of_array_s8(np, "paths-ofdm-bf", &len, ARRAY_SIZE(dest->path.ofdm_bf));
+ 	mt76_apply_array_limit(dev, dest->path.ofdm_bf, ARRAY_SIZE(dest->path.ofdm_bf), val,
+ 			       target_power, txs_delta, &max_power, n_chains,
+-			       MT76_SKU_BACKOFF_BF_OFFSET);
++			       of_property_read_bool(dev->dev->of_node, "emplus,rf-power-limits") ?
++			       MT76_SKU_BACKOFF : MT76_SKU_BACKOFF_BF_OFFSET);
+ 
+ 	val = mt76_get_of_array_s8(np, "paths-ru", &len, ARRAY_SIZE(dest->path.ru[0]) + 1);
+ 	mt76_apply_multi_array_limit(dev, dest->path.ru[0], ARRAY_SIZE(dest->path.ru[0]),
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -308,8 +308,9 @@
+ 							  &limits,
+ 							  target_power);
+ 
+-		/* MT7915N can not enable Backoff table without setting value in dts */
+-		if (!limits.path.ofdm[0])
++		/* The EWS276-FIT DT has complete tables. A clipped 0 dBm is valid. */
++		if (!limits.path.ofdm[0] &&
++		    !of_property_read_bool(dev->mt76.dev->of_node, "emplus,rf-power-limits"))
+ 			phy->sku_path_en = false;
+ 
+ 		target_power += path_delta;

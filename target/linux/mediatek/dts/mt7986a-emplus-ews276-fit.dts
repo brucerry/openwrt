@@ -219,4 +219,7 @@
 	pinctrl-names = "default", "dbdc";
 	pinctrl-0 = <&wf_2g_5g_pins>;
 	pinctrl-1 = <&wf_dbdc_pins>;
+	emplus,rf-power-limits;
 };
+
+#include "mt7986a-emplus-ews276-fit-power.dtsi"

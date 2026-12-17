@@ -1694,6 +1694,15 @@ define Device/emplus_ews276-fit
 endef
 TARGET_DEVICES += emplus_ews276-fit
 
+ifeq ($(DUMP)$(IB),)
+  DTS_CPPFLAGS += -I$(KDIR)
+  $(KDIR)/mt7986a-emplus-ews276-fit-power.dtsi: FORCE
+	$(PYTHON) $(TOPDIR)/target/linux/mediatek/rf/ews276-fit/power-limits.py --output $@
+  $(KDIR)/image-mt7986a-emplus-ews276-fit.dtb \
+  $(KDIR)/image-mt7986a-emplus-ews276-fit-initramfs.dtb \
+  $(KDIR)/image-mt7986a-emplus-ews276-fit-encrypted.dtb: $(KDIR)/mt7986a-emplus-ews276-fit-power.dtsi
+endif
+
 define Device/emplus_ews276-fit-signed
   $(call Device/emplus_ews276-fit)
   DEVICE_MODEL := EWS276-FIT (signed)
