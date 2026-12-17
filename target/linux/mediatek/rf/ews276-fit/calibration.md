@@ -1,9 +1,10 @@
-# Openwrt-25.12 factory Wi-Fi calibration on MTK platforms
+# Wi-Fi calibration on OpenWrt 25.12
 
-## Check the tools in Linux.
+## Check the tools in Linux
 
 ```sh
 ubus call system board
+apk list --installed kmod-mt7915e
 for tool in mt76-calibrate mt76-test iwpriv ated; do
     command -v "$tool" || echo "MISSING: $tool"
 done
@@ -16,8 +17,9 @@ are temporary.
 
 ## Calibrate and save
 
-For a blank Factory, export the unit's
-assigned Wi-Fi MAC addresses before saving. Replace the example MACs.
+For a blank Factory, export the unit's two assigned Wi-Fi MAC
+addresses in colon-separated form before saving. Replace the example
+MACs. Recalibration keeps the stored MACs when both variables are unset.
 
 ```sh
 export MT76_CAL_MAC_2G=02:11:22:33:44:50
@@ -26,12 +28,13 @@ export MT76_CAL_MAC_5G=02:11:22:33:44:51
 
 The built-in board EEPROM is the initial radio seed. The station generates
 per-unit group and DPD data. Confirm any instrument-driven trim in the
-production station procedure before qualifying the flow.
+production station procedure as part of station qualification.
 
 The station can set `MT76_CAL_BACKUP_DIR` to an existing mounted backup
 directory for the unit. Otherwise the pre-write dump stays in
 `/tmp/mt76-factory-calibration/factory-before.bin` until power-off. Retrieve that
-file before the unit leaves the station.
+file before rebooting or moving the unit off the station. For a repeat
+save, use a fresh backup directory for the unit.
 
 ```sh
 (
@@ -47,7 +50,13 @@ file before the unit leaves the station.
     iwpriv rax0 set ATE=DPD5G
     iwpriv rax0 show stat
     iwpriv rax0 set ATE=ATESTOP
-    ated -ira0 -c 'sync eeprom all'
+    dmesg > /tmp/factory-calibration-dmesg.txt
+    if grep -E 'Retry message|Message .* timeout|Hardware restart was requested|Factory calibration failed' \
+        /tmp/factory-calibration-dmesg.txt; then
+        echo "Calibration aborted. Check the driver log before saving."
+        exit 1
+    fi
+    ated -i ra0 -c 'sync eeprom all'
     mt76-calibrate apply
     trap - EXIT
     mt76-calibrate verify
@@ -60,39 +69,40 @@ to disappear after `wifi down`. Expect `group_prek complete`,
 The save step writes the EEPROM and generated pre-calibration data, compares
 the written NAND range byte for byte, and prints
 `Factory calibration written and verified`. Apply rebinds the Wi-Fi driver
-and brings Wi-Fi back up in the current session. Verify prints
+and brings Wi-Fi back up in the current session. PHY numbers can change
+after the rebind. Verify prints
 `Driver EEPROM matches Factory` and the hash of the full partition.
-Record the hash and repeat the check after an upgrade. If `dmesg` shows an
-MCU timeout or `Hardware restart was requested` during the session, skip the
-save, restart the Wi-Fi driver and repeat all three calibration steps.
+Record the hash. After reboot or sysupgrade, repeat:
 
-For conducted diagnostics, run `iw dev` for the active APs and
-`iw dev phy1-ap0 station dump` after a client associates. Use an analyzer
-for power and modulation checks. The `mt76-test` tool also
-provides bounded TX frame and RX frame tests during a `start`/`stop`
-session. Use the station-approved rates, chain masks, channels and power
-for these tests. When using testmode directly, stop TX/RX with
-`mt76-test phy0 set state=idle` before ending the session.
+```sh
+mt76-calibrate verify
+iw dev
+dmesg | grep -E 'missing precal data|eeprom load fail|Message .* timeout|Hardware restart was requested'
+```
+
+Expect the same hash, both APs with their assigned MACs, and no matching
+kernel errors. **If an MCU timeout or restart occurs during generation,
+reboot before repeating all three calibration steps.**
+
+For conducted diagnostics, find the AP name with `iw dev`, then run
+`iw dev <ap-interface> station dump` after a client associates. Use an analyzer
+for power and modulation checks. The [RF bench guide](README.md) shows
+a finite TX frame test with `mt76-test`. Use the station-approved rates,
+chain masks, channels and power for TX or RX tests. Stop the test with
+`mt76-test <phy> set state=idle` before ending the session.
 
 ## MTK station compatibility
 
 The commands above preserve the MediaTek shell spellings for ATE start,
 group pre-calibration, both DPD bands, stop and `ated -c 'sync eeprom all'`.
-`ra0` selects 2.4 GHz and `rax0` selects 5 GHz. If the station starts an
-`ated` network daemon for an HQA GUI, use its shell interface for this
-workflow. Verify the station procedure on the same unit, including any
-instrument-driven power or frequency trim steps it performs.
+`ra0` selects 2.4 GHz and `rax0` selects 5 GHz. Stations using the ATED
+network daemon or HQA GUI need a shell-based station flow for this build.
+The SDK `ated_ext` source reads the driver EEPROM and writes the named
+`Factory` MTD partition at its configured offset. The exact production
+station sequence and any additional trims still need a same-unit check.
 
 The OpenWrt driver consumes the EEPROM at Factory offset `0`, flags at
 `0x19a`, and the precal payload at `0x1010`. The writer preserves the
 rest of the partition and uses logical MTD through NMBM. The source port
 follows MediaTek's [MT7986 recalibration implementation](https://github.com/mediatek/softmac_mt76/blob/092420a2ebecb7ba4302544c36c119c586a61854/mt7915/testmode.c)
 and [station CLI mappings](https://github.com/mediatek/mtk-openwrt-feeds/blob/932c2249b1a4f2a344e2c674c60e2ed41a15c1e2/feed/app/atenl/files/iwpriv.sh).
-
-For another MT7986 dual-band product, select `mt76-factory-calibration` in
-its factory build. Add `mediatek,factory-calibration` to that build's Wi-Fi
-node and enable writes to its mapped EEPROM MTD partition. The tool finds
-the radio and partition through sysfs and `mediatek,mtd-eeprom`. The
-current layout requires a 2.4 GHz primary PHY, a 5 GHz secondary PHY and a
-little-endian MT7986 EEPROM at offset zero on logical NAND. Qualify each
-board's radio firmware, EEPROM layout and NAND mapping before factory use.
