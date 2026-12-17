@@ -150,10 +150,9 @@
 				label = "u-boot-env";
 				reg = <0x100000 0x80000>;
 			};
-			partition@180000 {
+			factory: partition@180000 {
 				label = "Factory";
 				reg = <0x180000 0x200000>;
-				read-only;
 			};
 			partition@380000 {
 				label = "FIP";
@@ -213,12 +212,13 @@
 	status = "okay";
 };
 
-/* The board-specific package supplies the existing MT7975 EEPROM fallback. */
 &wifi {
 	status = "okay";
 	pinctrl-names = "default", "dbdc";
 	pinctrl-0 = <&wf_2g_5g_pins>;
 	pinctrl-1 = <&wf_dbdc_pins>;
+	mediatek,mtd-eeprom = <&factory 0>;
+	mediatek,factory-calibration;
 	emplus,rf-power-limits;
 };
 

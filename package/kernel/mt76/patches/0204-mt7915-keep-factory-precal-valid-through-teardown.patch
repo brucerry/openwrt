@@ -1,0 +1,93 @@
+Subject: [PATCH] mt76: mt7915: run factory precal in ATE idle
+
+The MediaTek MT7986 reference submits group and DPD RE_CAL requests from
+ATE idle without the RF test/normal mode switches used for continuous
+TX. Preserve that sequence for precalibration so the monitor BSS remains
+in the ATE lifecycle used by the firmware.
+
+Invalidate completed factory precal if the MCU recovers and prevent
+debugfs from returning it while a reset is pending.
+---
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1416,6 +1416,17 @@
+ 	return ret;
+ }
+ 
++static void mt7915_invalidate_factory_cal(struct mt7915_dev *dev)
++{
++#ifdef CONFIG_NL80211_TESTMODE
++	/* Require a fresh driver session before saving after MCU recovery. */
++	if (dev->factory_cal.completed) {
++		dev->factory_cal.completed = 0;
++		dev->factory_cal.failed = true;
++	}
++#endif
++}
++
+ static void
+ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ {
+@@ -1441,6 +1452,7 @@
+ 	mt76_abort_scan(&dev->mt76);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7915_invalidate_factory_cal(dev);
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7915_mac_restart(dev))
+ 			break;
+@@ -1524,6 +1536,7 @@
+ 	}
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7915_invalidate_factory_cal(dev);
+ 
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+diff --git a/mt7915/testmode.c b/mt7915/testmode.c
+--- a/mt7915/testmode.c
++++ b/mt7915/testmode.c
+@@ -770,7 +770,7 @@
+ 	struct mt7915_dev *dev = phy->dev;
+ 	u32 group_len = mt7915_get_cal_group_size(dev);
+ 	u8 flag;
+-	int ret, restore;
++	int ret;
+ 
+ 	if (!dev->factory_cal.enabled || !dev->flash_mode)
+ 		return -EOPNOTSUPP;
+@@ -810,17 +810,12 @@
+ 		return -EINVAL;
+ 
+ 	dev->factory_cal.completed &= ~flag;
+-	ret = mt7915_tm_rf_switch_mode(dev, RF_OPER_RF_TEST);
+-	if (!ret) {
+-		if (flag == MT_EE_WIFI_CAL_GROUP)
+-			ret = mt7915_tm_request_cal(phy, MT7915_RF_GROUP_PRECAL,
+-						   0, group_len);
+-		else
+-			ret = mt7915_tm_dpd_cal(phy, flag == MT_EE_WIFI_CAL_DPD_2G);
+-	}
+-
+-	restore = mt7915_tm_rf_switch_mode(dev, RF_OPER_NORMAL);
+-	ret = ret ?: restore;
++	/* MediaTek submits RE_CAL from ATE idle without switching RF mode. */
++	if (flag == MT_EE_WIFI_CAL_GROUP)
++		ret = mt7915_tm_request_cal(phy, MT7915_RF_GROUP_PRECAL,
++					   0, group_len);
++	else
++		ret = mt7915_tm_dpd_cal(phy, flag == MT_EE_WIFI_CAL_DPD_2G);
+ 	if (ret) {
+ 		dev->factory_cal.failed = true;
+ 		dev_err(dev->mt76.dev, "Factory calibration failed: %d\n", ret);
+@@ -840,7 +835,8 @@
+ 		   MT_EE_WIFI_CAL_DPD_5G;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	if (!dev->factory_cal.failed && dev->factory_cal.completed == flags)
++	if (!dev->factory_cal.failed && dev->factory_cal.completed == flags &&
++	    !test_bit(MT76_MCU_RESET, &dev->mphy.state))
+ 		ret = simple_read_from_buffer(buf, count, pos, dev->factory_cal.data,
+ 				mt7915_get_cal_group_size(dev) + mt7915_get_cal_dpd_size(dev));
+ 	mutex_unlock(&dev->mt76.mutex);

@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+radio=${1-}
+case "${2-} ${3-}" in
+	'set ATE=ATESTART') exec mt76-calibrate start "$radio" ;;
+	'set ATE=ATESTOP') exec mt76-calibrate stop "$radio" ;;
+	'set ATE=GROUPREK') exec mt76-calibrate group "$radio" ;;
+	'set ATE=DPD2G') exec mt76-calibrate dpd2 "$radio" ;;
+	'set ATE=DPD5G') exec mt76-calibrate dpd5 "$radio" ;;
+	'show stat') exec mt76-calibrate stats "$radio" ;;
+	*) echo "iwpriv: use ATESTART, GROUPREK, DPD2G, DPD5G, ATESTOP, or show stat" >&2; exit 1 ;;
+esac

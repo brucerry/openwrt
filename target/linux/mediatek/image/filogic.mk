@@ -1682,7 +1682,7 @@ define Device/emplus_ews276-fit
   KERNEL_INITRAMFS := kernel-bin | lzma | \
 	fit lzma $$(KDIR)/image-$$(lastword $$(DEVICE_DTS)).dtb with-initrd | pad-to 64k
   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7986-firmware ews276-fit-eeprom \
-	iw wpad-basic-mbedtls ethtool
+	iw wpad-basic-mbedtls ethtool mt76-factory-calibration
   KERNEL_IN_UBI := 1
   IMAGES := sysupgrade.itb
   IMAGE/sysupgrade.itb := append-kernel | \

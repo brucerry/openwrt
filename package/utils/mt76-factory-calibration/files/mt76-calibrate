@@ -1,0 +1,286 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+set -eu
+
+debugfs=/sys/kernel/debug
+workspace=/tmp/mt76-factory-calibration
+eeprom_len=4096
+precal_offset=4112
+
+die() { echo "mt76-calibrate: $*" >&2; exit 1; }
+
+umask 077
+mkdir -p "$workspace"
+exec 9>"$workspace/lock"
+flock -x 9
+
+if ! grep -q ' /sys/kernel/debug debugfs ' /proc/mounts; then
+	mount -t debugfs debugfs "$debugfs"
+fi
+
+# Find the primary driver by its factory result file and the other PHY by its
+# band. The usual names are phy0 (2.4 GHz) and phy1 (5 GHz).
+action=${1-}
+radio=${2-}
+phy2=
+phy5=
+primary=
+for result in "$debugfs"/ieee80211/phy*/mt76/factory_precal; do
+	[ -r "$result" ] || continue
+	[ -z "$primary" ] || die "multiple factory calibration radios"
+	phy_path=${result%/mt76/factory_precal}
+	primary=${phy_path##*/}
+done
+[ -n "$primary" ] || die "boot an image with mt76 factory calibration enabled"
+
+radio_dev=$(readlink -f "/sys/class/ieee80211/$primary/device")
+radio_node="$radio_dev/of_node"
+[ -e "$radio_node/mediatek,factory-calibration" ] || die "factory calibration disabled"
+# This iw command requests a split wiphy dump with the channel lists.
+for phy_path in /sys/class/ieee80211/phy*; do
+	[ "$(readlink -f "$phy_path/device")" = "$radio_dev" ] || continue
+	phy_name=${phy_path##*/}
+	channels=$(iw phy "$phy_name" channels) || die "cannot list channels for $phy_name"
+	band=$(printf '%s\n' "$channels" | awk '
+		$1 == "*" && $3 == "MHz" {
+			if ($2 >= 2400 && $2 < 2500) has_2g = 1
+			if ($2 >= 5000 && $2 < 5925) has_5g = 1
+		}
+		END {
+			if (has_2g && !has_5g) print "2g"
+			if (has_5g && !has_2g) print "5g"
+		}')
+	case "$band" in
+		2g)
+			[ "$phy_name" = "$primary" ] || die "unexpected 2.4 GHz PHY $phy_name"
+			phy2=$phy_name
+			;;
+		5g)
+			[ -z "$phy5" ] || die "multiple 5 GHz PHYs for $primary"
+			phy5=$phy_name
+			;;
+	esac
+done
+[ -n "$phy2" ] && [ -n "$phy5" ] ||
+	die "cannot identify 2.4 GHz primary and 5 GHz secondary PHYs (primary: $primary)"
+
+radio_phy() {
+	case "$1" in
+		ra0|rai0|"$phy2") echo "$phy2" ;;
+		rax0|raix0|"$phy5") echo "$phy5" ;;
+		*) die "unknown radio $1" ;;
+	esac
+}
+
+wait_for_radio_down() {
+	local phy_name="$1" index interfaces elapsed=0
+	index=$(cat "/sys/class/ieee80211/$phy_name/index") || die "cannot read the index of $phy_name"
+
+	# wifi down returns before netifd removes the AP interfaces.
+	while :; do
+		interfaces=$(iw dev) || die "cannot list wireless interfaces"
+		if ! printf '%s\n' "$interfaces" | awk -v phy="phy#$index" '
+			/^phy#/ { selected = ($1 == phy) }
+			selected && ($1 == "Interface" || $1 == "Unnamed/non-netdev") { busy = 1 }
+			END { exit !busy }
+		'; then
+			return 0
+		fi
+		[ "$elapsed" -lt 15 ] || die "$phy_name still has wireless interfaces after 15 seconds; run wifi down first"
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+}
+
+start_radio() {
+	phy=$(radio_phy "$1")
+	monitor=mon${phy#phy}
+	[ -e "$workspace/$phy" ] && return 0
+	wait_for_radio_down "$phy"
+	iw phy "$phy" interface add "$monitor" type monitor || die "cannot create $monitor on $phy"
+	if ! ip link set "$monitor" up; then
+		iw dev "$monitor" del
+		die "cannot bring up $monitor"
+	fi
+	frequency=2412
+	[ "$phy" != "$phy5" ] || frequency=5180
+	if ! iw dev "$monitor" set freq "$frequency" HT20; then
+		iw dev "$monitor" del
+		die "cannot set $monitor to $frequency MHz"
+	fi
+	if ! mt76-test "$phy" set state=idle; then
+		iw dev "$monitor" del
+		die "cannot enter testmode on $phy"
+	fi
+	: > "$workspace/$phy"
+}
+
+stop_radio() {
+	phy=$(radio_phy "$1")
+	[ -e "$workspace/$phy" ] || return 0
+	mt76-test "$phy" set state=off
+	iw dev "mon${phy#phy}" del
+	rm -f "$workspace/$phy"
+}
+
+find_factory() {
+	eeprom_binding="$radio_node/mediatek,mtd-eeprom"
+	[ -r "$eeprom_binding" ] && [ "$(wc -c < "$eeprom_binding")" -eq 8 ] ||
+		die "expected a partition phandle and offset in mediatek,mtd-eeprom"
+	[ "$(hexdump -s 4 -n 4 -e '4/1 "%02x"' "$eeprom_binding")" = 00000000 ] ||
+		die "calibration requires EEPROM at partition offset 0"
+	handle=$(hexdump -n 4 -e '4/1 "%02x"' "$eeprom_binding")
+	factory=
+	for partition in /sys/class/mtd/mtd*; do
+		partition_handle="$partition/of_node/phandle"
+		[ -r "$partition_handle" ] || continue
+		[ "$(hexdump -n 4 -e '4/1 "%02x"' "$partition_handle")" = "$handle" ] ||
+			continue
+		[ -z "$factory" ] || die "multiple MTD devices match the EEPROM phandle"
+		factory=${partition##*/}
+	done
+	[ -n "$factory" ] && [ -c "/dev/$factory" ] || die "EEPROM MTD partition missing"
+	factory_size=$(cat "/sys/class/mtd/$factory/size")
+	erase_size=$(cat "/sys/class/mtd/$factory/erasesize")
+	[ "$erase_size" -gt 0 ] && [ "$factory_size" -gt "$precal_offset" ] &&
+		[ "$((factory_size % erase_size))" -eq 0 ] || die "invalid EEPROM partition geometry"
+	factory_blocks=$((factory_size / erase_size))
+}
+
+snapshot() {
+	precal="$workspace/precal.bin"
+	eeprom="$workspace/eeprom.bin"
+	cat "$debugfs/ieee80211/$primary/mt76/factory_precal" > "$precal" ||
+		die "run GROUPREK, DPD2G and DPD5G successfully first"
+	cat "$debugfs/ieee80211/$primary/mt76/eeprom" > "$eeprom"
+	[ "$(wc -c < "$eeprom")" -eq "$eeprom_len" ] || die "unexpected EEPROM length"
+	case "$(wc -c < "$precal")" in
+		362512|403472) ;;
+		*) die "unexpected MT7986 precal size" ;;
+	esac
+	[ "$(hexdump -n 2 -e '2/1 "%02x"' "$eeprom")" = 8679 ] ||
+		die "unexpected EEPROM chipset"
+	# Set group, 2.4 GHz DPD and 5 GHz DPD flags in the saved image.
+	printf '\007' | dd of="$eeprom" bs=1 seek=410 conv=notrunc 2>/dev/null
+}
+
+save() {
+	[ -n "$1" ] && [ -d "$1" ] || die "give an existing station backup directory"
+	rm -f "$workspace/readback.bin"
+	backup="$1/factory-before.bin"
+	image="$workspace/factory-calibrated.bin"
+	find_factory
+	snapshot
+
+	# A supplied MAC pair is for a newly provisioned unit. Keep the existing
+	# unit's identity by default. An empty Factory may contain the shared
+	# EEPROM seed MACs, so require station-issued MACs in that case.
+	magic=$(hexdump -n 2 -e '2/1 "%02x"' "/dev/$factory")
+	if [ -n "${MT76_CAL_MAC_2G:-}${MT76_CAL_MAC_5G:-}" ]; then
+		[ -n "${MT76_CAL_MAC_2G:-}" ] && [ -n "${MT76_CAL_MAC_5G:-}" ] ||
+			die "provide both MT76_CAL_MAC_2G and MT76_CAL_MAC_5G"
+		for mac in "$MT76_CAL_MAC_2G" "$MT76_CAL_MAC_5G"; do
+			printf '%s\n' "$mac" | grep -Eqi '^([0-9a-f][02468ace])(:[0-9a-f]{2}){5}$' ||
+				die "MAC must be unicast"
+			[ "$mac" != 00:00:00:00:00:00 ] || die "MAC cannot be zero"
+		done
+		[ "$(echo "$MT76_CAL_MAC_2G" | tr A-F a-f)" != "$(echo "$MT76_CAL_MAC_5G" | tr A-F a-f)" ] ||
+			die "the two radio MACs must differ"
+		printf '%s\n' "$MT76_CAL_MAC_2G" "$MT76_CAL_MAC_5G" |
+			tr ':\n' '  ' |
+			{
+				IFS=' ' read -r bytes || [ -n "$bytes" ]
+				for byte in $bytes; do
+					octal=$(printf '%03o' "0x$byte")
+					printf '%b' "\0$octal"
+				done
+			} > "$workspace/macs"
+		[ "$(wc -c < "$workspace/macs")" -eq 12 ] || die "MAC conversion failed"
+	elif [ "$magic" != 8679 ]; then
+		die "blank Factory requires the station-issued MT76_CAL_MAC_2G and MT76_CAL_MAC_5G"
+	else
+		dd if="/dev/$factory" of="$workspace/macs" bs=1 skip=4 count=12 2>/dev/null
+		[ "$(wc -c < "$workspace/macs")" -eq 12 ] || die "short Factory MAC read"
+	fi
+	dd if="$workspace/macs" of="$eeprom" bs=1 seek=4 conv=notrunc 2>/dev/null
+
+	# Preserve every byte outside the EEPROM and precal ranges, including
+	# bytes in the last eraseblock shared with the precal data.
+	limit=$(( (precal_offset + $(wc -c < "$precal") + erase_size - 1) / erase_size ))
+	[ "$limit" -le "$factory_blocks" ] || die "calibration exceeds the EEPROM partition"
+
+	[ ! -e "$backup" ] || die "backup already exists: $backup"
+	(set -C; dd if="/dev/$factory" bs="$erase_size" count="$factory_blocks" > "$backup") ||
+		die "could not create Factory backup"
+	[ "$(wc -c < "$backup")" -eq "$factory_size" ] || die "short Factory backup"
+	sync
+	dd if="$backup" of="$image" bs="$erase_size" count="$limit" 2>/dev/null
+	dd if="$eeprom" of="$image" conv=notrunc 2>/dev/null
+	dd if="$precal" of="$image" bs=16 seek=$((precal_offset / 16)) conv=notrunc 2>/dev/null
+	[ "$(wc -c < "$image")" -eq "$((limit * erase_size))" ] || die "bad merged image"
+
+	mtd write "$image" "/dev/$factory" || die "write failed, retain $backup"
+	dd if="/dev/$factory" of="$workspace/save-readback.bin" bs="$erase_size" count="$limit" 2>/dev/null
+	cmp -s "$image" "$workspace/save-readback.bin" || die "readback differs, retain $backup"
+	mv "$workspace/save-readback.bin" "$workspace/readback.bin"
+	sha256sum "$image" "$workspace/readback.bin"
+	echo "Factory calibration written and verified"
+}
+
+verify() {
+	find_factory
+	loaded="$workspace/loaded.bin"
+	dd if="/dev/$factory" of="$workspace/flash-eeprom.bin" bs="$eeprom_len" count=1 2>/dev/null
+	cat "$debugfs/ieee80211/$primary/mt76/eeprom" > "$loaded"
+	cmp -s "$loaded" "$workspace/flash-eeprom.bin" || die "driver EEPROM differs from Factory"
+	[ "$(hexdump -s 410 -n 1 -e '1/1 "%02x"' "$loaded")" = 07 ] ||
+		die "saved group and both DPD flags not present"
+	dd if="/dev/$factory" of="$workspace/factory-verify.bin" bs="$erase_size" count="$factory_blocks" 2>/dev/null
+	[ "$(wc -c < "$workspace/factory-verify.bin")" -eq "$factory_size" ] || die "short Factory read"
+	sha256sum "$workspace/factory-verify.bin"
+	echo "Driver EEPROM matches Factory"
+}
+
+case "$action" in
+	radios) printf "2.4 GHz: %s\n5 GHz: %s\n" "$phy2" "$phy5" ;;
+	start) start_radio "$radio" ;;
+	stop) stop_radio "$radio" ;;
+	group|dpd2|dpd5)
+		case "$action" in
+			group) phy=$primary; state=group_prek ;;
+			dpd2) phy=$phy2; state=dpd_2g ;;
+			dpd5) phy=$phy5; state=dpd_5g ;;
+		esac
+		[ -e "$workspace/$phy" ] || die "run ATESTART on $phy first"
+		[ -z "$radio" ] || [ "$(radio_phy "$radio")" = "$phy" ] || die "wrong radio for $action"
+		mt76-test "$phy" set "state=$state"
+		echo "$state complete"
+		;;
+	apply)
+		[ ! -e "$workspace/$phy2" ] && [ ! -e "$workspace/$phy5" ] ||
+			die "stop test mode on both PHYs first"
+		[ -e "$workspace/readback.bin" ] || die "save and verify calibration first"
+		find_factory
+		limit=$(( $(wc -c < "$workspace/readback.bin") / erase_size ))
+		dd if="/dev/$factory" of="$workspace/apply-readback.bin" bs="$erase_size" count="$limit" 2>/dev/null
+		cmp -s "$workspace/readback.bin" "$workspace/apply-readback.bin" ||
+			die "Factory readback differs"
+		driver=$(readlink -f "$radio_dev/driver")
+		radio_device=${radio_dev##*/}
+		[ -L "$driver/$radio_device" ] &&
+			[ -w "$driver/unbind" ] && [ -w "$driver/bind" ] ||
+			die "Wi-Fi driver unavailable for rebind"
+		wifi down
+		printf '%s' "$radio_device" > "$driver/unbind"
+		printf '%s' "$radio_device" > "$driver/bind"
+		wifi up
+		;;
+	stats)
+		phy=$(radio_phy "$radio")
+		mt76-test "$phy" dump stats
+		;;
+	save) save "$radio" ;;
+	verify) verify ;;
+	*) die "usage: mt76-calibrate radios, start|stop|group|dpd2|dpd5|stats [radio], save <backup-dir>, apply, verify" ;;
+esac

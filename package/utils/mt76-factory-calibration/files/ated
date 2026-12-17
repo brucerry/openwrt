@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+iface=
+command=
+while getopts 'i:c:' opt; do
+	case "$opt" in
+		i) iface=$OPTARG ;;
+		c) command=$OPTARG ;;
+		*) exit 1 ;;
+	esac
+done
+shift $((OPTIND - 1))
+
+case "$iface" in
+	ra0|rai0|rax0|raix0) ;;
+	phy[0-9]*)
+		case "${iface#phy}" in *[!0-9]*) echo "ated: invalid PHY" >&2; exit 1 ;; esac
+		;;
+	*) echo "ated: select the radio with -i" >&2; exit 1 ;;
+esac
+if [ "$#" -ne 0 ] || [ "$command" != 'sync eeprom all' ]; then
+	echo 'ated: use -i ra0 -c "sync eeprom all"' >&2
+	exit 1
+fi
+exec mt76-calibrate save "${MT76_CAL_BACKUP_DIR:-/tmp/mt76-factory-calibration}"
