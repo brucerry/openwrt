@@ -1723,6 +1723,9 @@ define Device/emplus_ews276-fit-encrypted
   $(call Device/emplus_ews276-fit-signed)
   DEVICE_MODEL := EWS276-FIT (signed and encrypted)
   DEVICE_DTS := mt7986a-emplus-ews276-fit-encrypted mt7986a-emplus-ews276-fit-initramfs
+  IMAGE/sysupgrade.itb := append-kernel | \
+	fit gzip $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb external-static-with-rootfs | \
+	append-metadata | check-size
   DEVICE_DTC_FLAGS := --pad 4096
   IMAGE_SIZE := 32m
   FIT_ENCRYPT := 1
