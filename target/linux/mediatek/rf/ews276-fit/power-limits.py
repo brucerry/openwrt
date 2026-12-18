@@ -10,9 +10,13 @@ from decimal import Decimal
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent
-MARKETS = {"US": "FCC", "CA": "IC"}
-CHANNELS = {"2g": range(1, 12), "5g": (36, 40, 44, 48, 149, 153, 157, 161, 165)}
-FREQUENCY_RANGES = ((2402000, 2472000), (5170000, 5250000), (5735000, 5835000))
+MARKETS = {"US": "FCC", "CA": "IC", "CE": "CE"}
+FCC_CHANNELS = {"2g": range(1, 12), "5g": (36, 40, 44, 48, 149, 153, 157, 161, 165)}
+CE_CHANNELS = {"2g": range(1, 14), "5g": (36, 40, 44, 48)}
+CHANNELS = {"US": FCC_CHANNELS, "CA": FCC_CHANNELS, "CE": CE_CHANNELS}
+# Union of the market-specific bench channels. mt7915 applies each profile's
+# channel restrictions again on regulatory updates.
+FREQUENCY_RANGES = ((2402000, 2482000), (5170000, 5250000), (5735000, 5835000))
 BANDS = {"2.4G": "2g", "5G": "5g", "6G": "6g"}
 WIDTHS = ("bw20", "bw40", "bw80", "bw160")
 SMALL_RUS = ("ru26", "ru52", "ru106")
@@ -43,7 +47,11 @@ MTK_RATE_LABELS = (
 # Half-dBm aggregate bench ceilings. The US exposure report's tune-up limits
 # and grant maxima both apply. CA uses the same provisional bench envelope.
 # Chain subtraction rounds 10*log10(N) UP to the next half dB.
-CEILINGS = {"2g": (47, 34), "low": (52, 41), "high": (56, 43)}
+FCC_CEILINGS = {"2g": (47, 34), "low": (52, 41), "high": (56, 43)}
+# CE bench ceilings start from 20/23 dBm EIRP and the board's 5 dBi
+# nominal antennas. Reserve another 6.5 dB for coherent four-chain BF.
+CEILINGS = {"US": FCC_CEILINGS, "CA": FCC_CEILINGS,
+            "CE": {"2g": (30, 17), "low": (36, 23)}}
 CHAIN_CEIL = (0, 0, 7, 10, 13)
 
 
@@ -106,9 +114,9 @@ def read_mtk(path, kind, schema):
 
 
 def import_mtk(source_dir, output_dir):
-    keys = [(band, ch) for band, channels in CHANNELS.items() for ch in channels]
     imports = []
     for country, region in MARKETS.items():
+        keys = [(band, ch) for band, channels in CHANNELS[country].items() for ch in channels]
         for kind, schema in SCHEMAS.items():
             name = "mt7986-sku" + ("-bf" if kind == "paths" else "")
             src = source_dir / f"{name}.{region}.dat"
@@ -118,10 +126,10 @@ def import_mtk(source_dir, output_dir):
             target = output_dir / f"{country}-{kind}.csv"
             if target.exists():
                 raise FileExistsError(target)
-            imports.append((src, target, schema, rows))
+            imports.append((src, target, schema, rows, keys))
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    for src, target, schema, rows in imports:
+    for src, target, schema, rows, keys in imports:
         with target.open("x", encoding="utf-8", newline="") as out:
             writer = csv.writer(out, lineterminator="\n")
             writer.writerow(["band", "channel"] + columns(schema))
@@ -130,7 +138,7 @@ def import_mtk(source_dir, output_dir):
         print(f"{target.name} <- {src.name} sha256={digest}")
 
 
-def read_csv(path, schema):
+def read_csv(path, schema, channels):
     result = {}
     with path.open(encoding="utf-8-sig", newline="") as file:
         records = csv.reader(file)
@@ -142,7 +150,7 @@ def read_csv(path, schema):
                 raise ValueError(f"{path}:{line}: wrong number of columns")
             band, ch = row[:2]
             key = (band, int(ch))
-            if key in result or key[1] not in CHANNELS.get(band, ()):
+            if key in result or key[1] not in channels.get(band, ()):
                 raise ValueError(f"{path}:{line}: duplicate or unreviewed channel {key}")
             try:
                 values = iter(half_dbm(value.strip()) for value in row[2:])
@@ -150,32 +158,33 @@ def read_csv(path, schema):
                                for group, labels in schema.items()}
             except ValueError as error:
                 raise ValueError(f"{path}:{line}: {error}") from error
-    for band, channels in CHANNELS.items():
-        for ch in channels:
+    for band, band_channels in channels.items():
+        for ch in band_channels:
             if (band, ch) not in result:
                 raise ValueError(f"{path}: missing {band} channel {ch}")
     return result
 
 
-def row_for_channel(tables, group, band, ch):
+def row_for_channel(tables, channels, group, band, ch):
     # Vendor uses center channel in 2.4 GHz. MT76 has one row per primary.
     # Use the least value of that row and both possible HT40 centers.
     candidates = [ch]
     if band == "2g":
         candidates.extend((ch + other) // 2 for other in (ch - 4, ch + 4)
-                          if other in CHANNELS[band])
+                          if other in channels[band])
     return [min(values) for values in zip(*(tables[band, c][group] for c in candidates))]
 
 
-def limits(rates, paths, band, channel):
-    normal, bf = CEILINGS[band if band == "2g" else "low" if channel < 100 else "high"]
+def limits(rates, paths, market, band, channel):
+    channels = CHANNELS[market]
+    normal, bf = CEILINGS[market][band if band == "2g" else "low" if channel < 100 else "high"]
 
     def rate(group):
         return [min(value, normal - CHAIN_CEIL[4])
-                for value in row_for_channel(rates, group, band, channel)]
+                for value in row_for_channel(rates, channels, group, band, channel)]
 
     def path(group, chains, beamforming=False):
-        values = row_for_channel(paths, group, band, channel)
+        values = row_for_channel(paths, channels, group, band, channel)
         ceiling = bf if beamforming else normal
         return [min(value, ceiling - CHAIN_CEIL[n]) for value, n in zip(values, chains)]
 
@@ -199,19 +208,22 @@ def limits(rates, paths, band, channel):
 
 def load_limits(data_dir):
     tables = {}
-    for country in MARKETS:
-        rates, paths = (read_csv(data_dir / f"{country}-{kind}.csv", schema)
+    for market, channels in CHANNELS.items():
+        rates, paths = (read_csv(data_dir / f"{market}-{kind}.csv", schema, channels)
                         for kind, schema in SCHEMAS.items())
-        tables[country] = {(band, ch): limits(rates, paths, band, ch)
-                           for band, channels in CHANNELS.items() for ch in channels}
-    # At probe, and for other country codes, use the more restrictive of the
-    # two reviewed bench envelopes. Avoid mt76's uncapped missing-row fallback.
-    tables["fallback"] = {
-        key: {prop: [[min(x, y) for x, y in zip(a, b)]
-                     for a, b in zip(rows, tables["CA"][key][prop])]
-              for prop, rows in properties.items()}
-        for key, properties in tables["US"].items()
-    }
+        tables[market] = {(band, ch): limits(rates, paths, market, band, ch)
+                          for band, band_channels in channels.items() for ch in band_channels}
+    # At probe and for other regulatory regions, use the common channels and
+    # lowest limits across all three bench profiles.
+    common = set.intersection(*(set(records) for records in tables.values()))
+    fallback = {}
+    for key in sorted(common):
+        fallback[key] = {}
+        for prop in tables["US"][key]:
+            entries = [records[key][prop] for records in tables.values()]
+            fallback[key][prop] = [[min(values) for values in zip(*rows)]
+                                   for rows in zip(*entries)]
+    tables["fallback"] = fallback
 
     return tables
 
@@ -225,9 +237,12 @@ def generate(data_dir):
              "\tpower-limits {"]
     for country, records in tables.items():
         lines.append(f"\t\tprofile-{country.lower()} {{")
-        if country in MARKETS:
+        if country == "CE":
+            lines.append('\t\t\tregdomain = "etsi";')
+        elif country in MARKETS:
             lines.append(f'\t\t\tcountry = "{country}";')
-        for band, channels in CHANNELS.items():
+        for band in FCC_CHANNELS:
+            channels = [ch for record_band, ch in records if record_band == band]
             lines.append(f"\t\t\ttxpower-{band} {{")
             blocked = {prop: [[1] * len(row) for row in rows]
                        for prop, rows in records[band, channels[0]].items()}
@@ -237,6 +252,8 @@ def generate(data_dir):
                 lines.extend([f"\t\t\t\tchannel-{ch} {{",
                               "\t\t\t\t\tchannels = " +
                               ("<1 255>;" if ch == "blocked" else f"<{ch} {ch}>;")])
+                if ch == "blocked":
+                    lines.append("\t\t\t\t\templus,channel-disabled;")
                 for prop, rows in (blocked if ch == "blocked" else records[band, ch]).items():
                     encoded = ",\n\t\t\t\t\t\t".join(
                         "/bits/ 8 <" + " ".join(str(value & 255) for value in row) + ">"
