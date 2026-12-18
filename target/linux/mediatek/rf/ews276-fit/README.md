@@ -10,27 +10,61 @@
 Edit the power cells in **dBm**, from 0 to 31.5 in steps of 0.5 dB. Keep
 the column names and channel rows.
 
-### SDK reference and conversion
+### Power table conversion
 
 The generator encodes half-dBm values for mt76. It uses the lowest
-applicable SDK row across a 2.4 GHz primary channel and its possible
+applicable CSV limit across a 2.4 GHz primary channel and its possible
 HT40 centers, maps bandwidth/MCS and HE RU entries, and applies
 per-chain ceilings to normal and beamforming paths. It subtracts
 `10 × log10(N)` from the aggregate ceiling for `N` TX chains, rounding
 the subtraction up to the next 0.5 dB. Bandwidth rows use MCS 0–9 and
-HE RU rows carry HE MCS 0–11. The driver shares one slot for HT40 MCS32 and VHT40 MCS8, so the generator takes the lower
-limit. Where the firmware omits a beamforming path slot, the generator
+HE RU rows carry HE MCS 0–11. The driver shares one slot for HT40 MCS32
+and VHT40 MCS8, so the generator takes the lower limit. Where the firmware omits a beamforming path slot, the generator
 adds padding so subsequent TX-chain entries stay aligned.
 
-US and CA are bench profiles. New configurations start in US. Other
-country codes use the lower of the two tables per cell, subject to
-kernel regulatory rules. The board limits the 2.4 GHz channel set to
-1–11 and the 5 GHz set to 36–48 and 149–165. The current device tree
-excludes DFS channels. CSV entries describe limits for supported modes
-and widths. Conducted RF parity and certification remain pending.
+US, CA and CE are bench profiles. New configurations start in US.
+The driver selects US or CA by country code and CE automatically for
+countries in the ETSI regulatory region. Set the actual country code,
+for example DE for Germany. In `iw reg get`, `DFS-ETSI` identifies the
+regulatory region used for profile selection.
+
+| Profile | 2.4 GHz | 5 GHz |
+| --- | --- | --- |
+| US, CA | 1–11 | 36–48, 149–165 |
+| CE (ETSI) | 1–13 | 36–48 (indoor) |
+| Fallback | 1–11 | 36–48 |
+
+The kernel regulatory rules further limit channels and widths. The
+fallback uses the common channels and the lowest power limits of all
+three profiles. The CE bench ceiling uses nominal 5 dBi antenna gain,
+15 dBm aggregate conducted power on 2.4 GHz and 18 dBm on 5 GHz, with
+an additional 6.5 dB reduction for beamforming. The generator applies
+these ceilings to the CSV values. Conducted RF measurements and
+certification review are pending.
+
+DFS operation remains disabled in the current profiles, which exclude
+channels 52–64 and 100–144.
 
 For a change to the market/channel envelope, update `power-limits.py`
-and the affected CSV rows together.
+and the affected CSV rows together. Build from the OpenWrt root with
+`make -j8` to generate and apply the updated DTS tables. Use the complete
+new image with matching mt76 release r7.
+
+To generate or check the DTS include locally, run from this directory:
+
+```sh
+python3 power-limits.py --output /tmp/wifi-power.dtsi
+python3 power-limits.py --check --output /tmp/wifi-power.dtsi
+```
+
+To convert supplied SKU data files to CSV in a new directory:
+
+```sh
+python3 power-limits.py --import-mtk /path/to/sku-tables --data-dir "$(mktemp -d)"
+```
+
+Supply `mt7986-sku.{FCC,IC,CE}.dat` and
+`mt7986-sku-bf.{FCC,IC,CE}.dat` in the input directory.
 
 ## Run a bench test
 
@@ -38,7 +72,8 @@ and the affected CSV rows together.
 
 Use `uci show wireless` and `iw dev` to check the radio, PHY and interface
 names. This example tests US channel 36 at 80 MHz with the 2.4 GHz AP off.
-Use `MARKET=CA` for the Canadian bench comparison.
+Use `MARKET=CA` for the Canadian bench test or an actual ETSI
+country such as `MARKET=DE` for testing in Germany.
 
 ```sh
 cp -p /etc/config/wireless /tmp/wireless.before
@@ -88,16 +123,23 @@ cat "$RF/txpower_path" > /tmp/paths.txt
 ```
 
 Copy both captures to the PC beside the converter and the tested build's CSVs.
+Select the corresponding profile for each capture. For example, with an
+ETSI country selected on channel 36:
 
 ```sh
-python3 power-limits.py --verify-readback US 5g 36 rates.txt paths.txt
+python3 power-limits.py --verify-readback CE 5g 36 rates.txt paths.txt
 ```
 
-Use the actual market, band (`2g` or `5g`) and channel shown in the
-rate-table header. The verifier checks the supported rows against the
-generated ceilings. Its inputs are firmware half-dBm counts. Record
+Pass `US`, `CA` or `CE` for the corresponding capture, with the band
+(`2g` or `5g`) and channel shown in the rate-table header. `CE` is the
+CSV profile name. For country configuration use the actual country code.
+The verifier checks the supported rows against the generated ceilings.
+Its inputs are firmware half-dBm counts. Record
 the country, primary channel, width and readback for each enabled
-channel in both bench profiles. Measure conducted power separately.
+channel in all three bench profiles. Run `iw phy phy1 channels` after
+each country change, using the actual PHY name, and check the allowed
+channels against the profile table above. Inspect the firmware tables
+after Wi-Fi reload. Measure conducted power separately.
 
 Restore the saved config and regulatory setting.
 
@@ -139,11 +181,11 @@ use the lab-agreed mode, duty cycle, power, chain mask and beamforming
 settings. Check normal AP-mode power separately using the profile and
 readback steps above.
 
-## Compare MTK and OpenWrt
+## Measure conducted TX power
 
 Use the same calibrated unit and RF routing where possible. Record the
-full Factory hash on both builds and keep a copy of the calibration
-before changing firmware. On calibrated OpenWrt, `mt76-calibrate verify`
+full Factory hash and keep a copy of the calibration before changing
+firmware. On a calibrated unit, `mt76-calibrate verify`
 compares the loaded EEPROM with Factory, checks the calibration flags
 and prints the partition hash. See [the calibration guide](calibration.md)
 for the save and verification procedure.
@@ -158,41 +200,25 @@ test -n "$factory" &&
 Copy the dump to the test PC before changing firmware. Use a separate
 filename for each unit and firmware version.
 
-On the MediaTek SDK build, record `SkuTableIdx`, `SKUenable`,
-`BFBACKOFFenable` and `TxPower` from the active radio profiles. The SDK
-guide `HowToBuildAndControlSKU` names
-`/etc/wireless/mediatek/mt7986-ax6000.dbdc.b0.dat` and `.b1.dat`.
-`TxPower` is a percentage. Both packaged profiles use index 0 (FCC)
-with SKU limiting and beamforming backoff disabled. For a comparison
-with those limits active, set `SKUenable=1` and `BFBACKOFFenable=1` in
-both lab profiles. Set `SkuTableIdx` to `0` for FCC or `2` for IC, run
-`wifi reload` on the SDK, and confirm the settings in the driver output.
-Keep a copy of the original profiles and restore them after the test.
-The commands below query the 5 GHz radio on the SDK build.
-
-```sh
-iwpriv rax0 show Channel
-iwpriv rax0 show HtBw
-iwpriv rax0 set TxPowerInfo=0
-iwpriv rax0 set TxPowerInfo=1
-iwpriv rax0 set TxPowerInfo=2
-iwpriv rax0 set BFBackoffInfo=0
-dmesg | tail -n 150
-```
-
-Use `ra0` for 2.4 GHz. Match country, primary/center channel, width, MCS,
-streams, active chains, beamforming and duty cycle using the lab's approved
+Match country, primary/center channel, width, MCS, streams, active
+chains, beamforming and duty cycle using the lab's approved
 traffic and measurement setup. Verify the transmitted mode with the analyzer.
 Take at least three samples. Correct each port by adding its measured path
 loss in dB to the instrument reading in dBm. Sum port powers in mW for an
 aggregate result.
 
-Record one row per matched test point. Keep the software readbacks
-and analyzer measurements in separate columns.
+Record one row per firmware version and matched test point. Keep the
+software readbacks and analyzer measurements in separate columns.
 
-| Market, channel, width | Rate/MCS, streams, chains, BF, duty | Requested power (SDK %, OpenWrt dBm) | Firmware readback (dBm) | Analyzer reading (dBm) and path loss (dB) | Corrected conducted power (SDK/OpenWrt, dBm) | Difference, spread, tolerance (dB) |
-| --- | --- | --- | --- | --- | --- | --- |
+| Firmware version | Market, channel, width | Rate/MCS, streams, chains, BF, duty | Requested power (dBm) | Firmware readback (dBm) | Analyzer reading (dBm) and path loss (dB) | Corrected conducted power (dBm) | Difference, spread, tolerance (dB) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
 
 ## Prepare for certification review
 
 See [FCC equipment change rules](https://www.ecfr.gov/current/title-47/section-2.1043) and [ISED RSP-100](https://ised-isde.canada.ca/site/spectrum-management-telecommunications/en/devices-and-equipment/radio-standards-procedures-rsp/rsp-100-certification-radio-apparatus-and-broadcasting-equipment).
+For CE, see the [EU 2.4 GHz spectrum conditions](https://eur-lex.europa.eu/eli/dec_impl/2025/105/oj),
+[5 GHz WAS/RLAN conditions](https://eur-lex.europa.eu/eli/dec_impl/2022/179/oj)
+and the [Radio Equipment Directive](https://eur-lex.europa.eu/eli/dir/2014/53/oj).
+Check the final antenna assembly, conducted output, EIRP, PSD and band
+edges against the applicable test plan. Confirm the release requirements
+and DFS scope with the certification team.

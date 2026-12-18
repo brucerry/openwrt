@@ -91,18 +91,13 @@ a finite TX frame test with `mt76-test`. Use the station-approved rates,
 chain masks, channels and power for TX or RX tests. Stop the test with
 `mt76-test <phy> set state=idle` before ending the session.
 
-## MTK station compatibility
+## Factory station and storage
 
-The commands above preserve the MediaTek shell spellings for ATE start,
-group pre-calibration, both DPD bands, stop and `ated -c 'sync eeprom all'`.
-`ra0` selects 2.4 GHz and `rax0` selects 5 GHz. Stations using the ATED
-network daemon or HQA GUI need a shell-based station flow for this build.
-The SDK `ated_ext` source reads the driver EEPROM and writes the named
-`Factory` MTD partition at its configured offset. The exact production
-station sequence and any additional trims still need a same-unit check.
+`ra0` selects 2.4 GHz and `rax0` selects 5 GHz. Use the shell
+commands in this guide from the factory station. Stations using an
+ATED network daemon or HQA GUI require a shell-based station flow
+for this build.
 
-The OpenWrt driver consumes the EEPROM at Factory offset `0`, flags at
-`0x19a`, and the precal payload at `0x1010`. The writer preserves the
-rest of the partition and uses logical MTD through NMBM. The source port
-follows MediaTek's [MT7986 recalibration implementation](https://github.com/mediatek/softmac_mt76/blob/092420a2ebecb7ba4302544c36c119c586a61854/mt7915/testmode.c)
-and [station CLI mappings](https://github.com/mediatek/mtk-openwrt-feeds/blob/932c2249b1a4f2a344e2c674c60e2ed41a15c1e2/feed/app/atenl/files/iwpriv.sh).
+The driver consumes the EEPROM at Factory offset `0`, flags at
+`0x19a`, and the pre-calibration payload at `0x1010`. The writer
+preserves the rest of the partition and uses logical MTD through NMBM.
