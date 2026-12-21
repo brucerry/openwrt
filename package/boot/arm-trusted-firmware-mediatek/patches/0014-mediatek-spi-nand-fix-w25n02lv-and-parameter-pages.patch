@@ -1,0 +1,254 @@
+Subject: [PATCH] mediatek: spi-nand: fix W25N02LV and parameter page handling
+
+Match EF 8A 22 directly and select ordinary buffer reads with ECC on.
+The W25N02LV has 128 physical spare bytes and 2048 eraseblocks. The
+status value 3 represents corrected bitflips, not an uncorrectable page.
+Restore ECC after raw marker checks for warm boot.
+
+Use each parameter page copy's own CRC, validate the recovered copy,
+and propagate failed ID lookup. Avoid geometry-dependent division
+before parameter page discovery.
+
+---
+--- a/plat/mediatek/apsoc_common/drivers/spi_nand/mtk_spi_nand.c
++++ b/plat/mediatek/apsoc_common/drivers/spi_nand/mtk_spi_nand.c
+@@ -20,6 +20,12 @@
+ 
+ #define SPI_NAND_MAX_ID_LEN		4U
+ #define DELAY_US_400MS			400000U
++#define WINBOND_ID			0xEFU
++#define WINBOND_CFG_BUF_READ		BIT(3)
++#define WINBOND_CFG_ACR_ENABLE		BIT(2)
++#define WINBOND_CFG_BRC_ENABLE		BIT(1)
++#define WINBOND_STATUS_ECC_MASK		GENMASK_32(5, 4)
++
+ #define ETRON_ID			0xD5U
+ #define FUDAN_ID			0xA1U
+ #define GIGADEVICE_ID			0xC8U
+@@ -46,6 +52,7 @@
+ #define SPI_NAND_MEMORG_4G_4K_256		SPI_NAND_MEMORG(4096, 256, 64, 2048, 1, 1)
+ 
+ static struct spinand_device spinand_dev;
++static bool w25n02lv;
+ 
+ #pragma weak plat_get_spi_nand_data
+ int plat_get_spi_nand_data(struct spinand_device *device) {
+@@ -64,6 +71,9 @@
+ 	SPI_NAND_INFO("W25N01GV",
+ 		SPI_NAND_ID(true, 3, 0xef, 0xaa, 0x21, 0x00),
+ 		SPI_NAND_MEMORG_1G_2K_64, true, false),
++	SPI_NAND_INFO("W25N02LV",
++		SPI_NAND_ID(true, 3, 0xef, 0x8a, 0x22, 0x00),
++		SPI_NAND_MEMORG_2G_2K_128, true, false),
+ 	SPI_NAND_INFO("MX35LF1GE4AB",
+ 		SPI_NAND_ID(true, 2, 0xc2, 0x12, 0x00, 0x00),
+ 		SPI_NAND_MEMORG_1G_2K_64, true, true)
+@@ -217,16 +227,11 @@
+ static int spi_nand_load_page(unsigned int page)
+ {
+ 	struct spi_mem_op op;
+-	uint32_t nbpages_per_block = spinand_dev.nand_dev->block_size /
+-				     spinand_dev.nand_dev->page_size;
+-	uint32_t block_nb = page / nbpages_per_block;
+-	uint32_t page_nb = page - (block_nb * nbpages_per_block);
+-	uint32_t block_sh = __builtin_ctz(nbpages_per_block);
+ 
+ 	zeromem(&op, sizeof(struct spi_mem_op));
+ 	op.cmd.opcode = SPI_NAND_OP_LOAD_PAGE;
+ 	op.cmd.buswidth = SPI_MEM_BUSWIDTH_1_LINE;
+-	op.addr.val = (block_nb << block_sh) | page_nb;
++	op.addr.val = page;
+ 	op.addr.nbytes = 3U;
+ 	op.addr.buswidth = SPI_MEM_BUSWIDTH_1_LINE;
+ 
+@@ -236,15 +241,16 @@
+ static int spi_nand_read_from_cache(unsigned int page, unsigned int offset,
+ 				    uint8_t *buffer, unsigned int len)
+ {
+-	uint32_t nbpages_per_block = spinand_dev.nand_dev->block_size /
+-				     spinand_dev.nand_dev->page_size;
+-	uint32_t block_nb = page / nbpages_per_block;
+-	uint32_t page_sh = __builtin_ctz(spinand_dev.nand_dev->page_size) + 1U;
+-
+ 	spinand_dev.spi_read_cache_op.addr.val = offset;
+ 
+-	if ((spinand_dev.nand_dev->nb_planes > 1U) && ((block_nb % 2U) == 1U)) {
+-		spinand_dev.spi_read_cache_op.addr.val |= (uint64_t)1U << page_sh;
++	if (spinand_dev.nand_dev->nb_planes > 1U) {
++		uint32_t nbpages_per_block = spinand_dev.nand_dev->block_size /
++						    spinand_dev.nand_dev->page_size;
++		uint32_t block_nb = page / nbpages_per_block;
++		uint32_t page_sh = __builtin_ctz(spinand_dev.nand_dev->page_size) + 1U;
++
++		if (block_nb % 2U)
++			spinand_dev.spi_read_cache_op.addr.val |= (uint64_t)1U << page_sh;
+ 	}
+ 
+ 	spinand_dev.spi_read_cache_op.data.buf = buffer;
+@@ -280,7 +286,9 @@
+ 		return ret;
+ 	}
+ 
+-	if (ecc_enabled && ((status & SPI_NAND_STATUS_ECC_UNCOR) != 0U)) {
++	if (ecc_enabled && (status & SPI_NAND_STATUS_ECC_UNCOR) &&
++	    (!w25n02lv || (status & WINBOND_STATUS_ECC_MASK) ==
++	     SPI_NAND_STATUS_ECC_UNCOR)) {
+ 		return -EBADMSG;
+ 	}
+ 
+@@ -297,6 +305,12 @@
+ 	ret = spi_nand_read_page(block * nbpages_per_block,
+ 				 spinand_dev.nand_dev->page_size,
+ 				 bbm_marker, sizeof(bbm_marker), false);
++	if (w25n02lv) {
++		int restore = spi_nand_ecc_enable(true);
++
++		if (!ret)
++			ret = restore;
++	}
+ 	if (ret != 0) {
+ 		return ret;
+ 	}
+@@ -464,7 +478,7 @@
+ {
+ 	int ret = 0;
+ 	int i;
+-	uint16_t crc = be16toh(casn->crc);
++	uint16_t crc;
+ 	uint16_t crc_compute;
+ 
+ 	/* There are 3 copies of CASN Pages V1. Choose one avabilable copy
+@@ -477,6 +491,7 @@
+ 			continue;
+ 		}
+ 
++		crc = be16toh(casn[i].crc);
+ 		crc_compute = crc16(CASN_CRC_BASE, (uint8_t *)&casn[i],
+ 				    SPINAND_CASN_CRC_OFS);
+ 		INFO("CASN COPY %d CRC read: 0x%x, compute: 0x%x\n",
+@@ -492,7 +507,7 @@
+ 		break;
+ 	}
+ 
+-	if(i == CASN_PAGE_V1_COPIES && ret == -EBADMSG) {
++	if(i == CASN_PAGE_V1_COPIES) {
+ 		const void *srcbufs[CASN_PAGE_V1_COPIES];
+ 		int j;
+ 
+@@ -506,11 +521,12 @@
+ 
+ 		crc_compute = crc16(CASN_CRC_BASE, (uint8_t *) casn,
+ 			    SPINAND_CASN_CRC_OFS);
+-		if (crc_compute != crc) {
++		if (be32toh(casn->signature) != CASN_SIGNATURE ||
++		    crc_compute != be16toh(casn->crc)) {
+ 			ERROR("CASN page recovery failed, aborting\n");
+ 			return -EBADMSG;
+ 		}
+-		ret = spinand_check_casn_validity(casn + i);
++		ret = spinand_check_casn_validity(casn);
+ 		if (ret < 0)
+ 			return ret;
+ 		NOTICE("CASN page recovery succeeded\n");
+@@ -529,7 +545,7 @@
+ {
+ 	int ret = 0;
+ 	int i;
+-	uint16_t crc = htole16(pp->integrity_crc);
++	uint16_t crc;
+ 	uint16_t crc_compute;
+ 
+ 	for(i=0; i<PARAMETER_PAGE_COPIES; i++) {
+@@ -540,6 +556,7 @@
+ 			continue;
+ 		}
+ 
++		crc = le16toh(pp[i].integrity_crc);
+ 		crc_compute = crc16(ONFI_CRC_BASE, (uint8_t *)&pp[i],
+ 				    SPINAND_PARAMETER_CRC_OFS);
+ 		INFO("PP COPY %d CRC read: 0x%x, compute: 0x%x\n",
+@@ -547,7 +564,7 @@
+ 
+ 		// FUDAN integrity CRC (bytes 254-255) is reversed
+ 		if (crc != crc_compute)
+-			crc = htobe16(pp->integrity_crc);
++			crc = be16toh(pp[i].integrity_crc);
+ 
+ 		if (crc != crc_compute) {
+ 			ret = -EBADMSG;
+@@ -558,7 +575,7 @@
+ 		break;
+ 	}
+ 
+-	if(i == PARAMETER_PAGE_COPIES && ret == -EBADMSG) {
++	if (i == PARAMETER_PAGE_COPIES) {
+ 		const void *srcbufs[PARAMETER_PAGE_COPIES];
+ 		int j;
+ 
+@@ -572,7 +589,10 @@
+ 
+ 		crc_compute = crc16(ONFI_CRC_BASE, (uint8_t *) pp,
+ 			    SPINAND_PARAMETER_CRC_OFS);
+-		if (crc_compute != htole16(pp->integrity_crc)) {
++		if ((htobe32(pp->pp_signature) != ONFI_SIGNATURE &&
++		     htobe32(pp->pp_signature) != NAND_SIGNATURE) ||
++		    (crc_compute != le16toh(pp->integrity_crc) &&
++		     crc_compute != be16toh(pp->integrity_crc))) {
+ 			ERROR("Parameter page recovery failed, aborting\n");
+ 			return -EBADMSG;
+ 		}
+@@ -703,8 +723,7 @@
+ 
+ 	for (i = 0; i < ARRAY_SIZE(spi_nand_flash); i++) {
+ 		nand_id = spi_nand_flash[i].nand_id;
+-		if (nand_id.id_dummy)
+-			id_dummy = 1;
++		id_dummy = nand_id.id_dummy ? 1 : 0;
+ 		for (j = 0; j < nand_id.id_len; j++) {
+ 			if (id[j + id_dummy] != nand_id.id_data[j])
+ 				break;
+@@ -872,6 +891,16 @@
+ 		return ret;
+ 	}
+ 
++	w25n02lv = false;
++	ret = spi_nand_read_id(id);
++	if (!ret && id[1] == WINBOND_ID && id[2] == 0x8a && id[3] == 0x22) {
++		w25n02lv = true;
++		ret = spi_nand_set_data_via_id(&spinand_dev, id, &vendor_id);
++		if (ret)
++			return ret;
++		goto success;
++	}
++
+ 	casn = (struct casn_page *)buf;
+ 	ret = spi_nand_read_casn((struct casn_page *)buf, &sel);
+ 	if (ret) {
+@@ -899,7 +928,10 @@
+ 	if (ret) {
+ 		return ret;
+ 	}
+-	spi_nand_set_data_via_id(&spinand_dev, id, &vendor_id);
++	ret = spi_nand_set_data_via_id(&spinand_dev, id, &vendor_id);
++	if (ret)
++		return ret;
++	w25n02lv = id[1] == WINBOND_ID && id[2] == 0x8a && id[3] == 0x22;
+ 
+ success:
+ 	assert((spinand_dev.nand_dev->page_size != 0U) &&
+@@ -921,6 +953,15 @@
+ 		return ret;
+ 	}
+ 
++	if (w25n02lv) {
++		ret = spi_nand_update_cfg(BIT(6) | WINBOND_CFG_BUF_READ |
++					 WINBOND_CFG_ACR_ENABLE | WINBOND_CFG_BRC_ENABLE |
++					 SPI_NAND_CFG_ECC_EN,
++					 WINBOND_CFG_BUF_READ | SPI_NAND_CFG_ECC_EN);
++		if (ret)
++			return ret;
++	}
++
+ 	if (use_casn) {
+ 		strlcpy(manufacturer, casn[sel].manufacturer, sizeof(manufacturer));
+ 		sanitize_string(manufacturer, sizeof(manufacturer));
