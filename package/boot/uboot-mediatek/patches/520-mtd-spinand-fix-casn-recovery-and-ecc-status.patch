@@ -1,0 +1,144 @@
+Subject: [PATCH] mtd: spinand: fix CASN recovery and ECC status handling
+
+Validate each CASN copy's own CRC and the recovered copy at index
+zero. Clear CASN state on fallback to static detection. Reject invalid
+ECC geometry and operators before using them, and propagate failures
+from advanced ECC register reads. Decode the second byte correctly.
+
+---
+--- a/drivers/mtd/nand/spi/core.c
++++ b/drivers/mtd/nand/spi/core.c
+@@ -514,21 +514,26 @@
+ static size_t eccsr_minus_op(size_t val, size_t mask) { return val - mask; }
+ static size_t eccsr_mul_op(size_t val, size_t mask) { return val * mask; }
+ 
+-static void spinand_read_adv_ecc(struct spinand_device *spinand,
++static int spinand_read_adv_ecc(struct spinand_device *spinand,
+ 				 struct spi_mem_op *ops, u16 *eccsr,
+ 				 u16 mask, u8 shift,
+ 				 u8 pre_op, u8 pre_mask)
+ {
+ 	u8 *p = spinand->scratchbuf;
+-
+-	spi_mem_exec_op(spinand->slave, ops);
+-
+-	if (likely(mask <= 0xff))
++	int ret;
++
++	ret = spi_mem_exec_op(spinand->slave, ops);
++	if (ret)
++		return ret;
++
++	if (ops->data.nbytes == 1)
+ 		*eccsr += (*p & mask) >> shift;
+ 	else
+-		*eccsr += (((*p << 8) | (*p+1)) & mask) >> shift;
++		*eccsr += (((p[0] << 8) | p[1]) & mask) >> shift;
+ 
+ 	*eccsr = spinand->eccsr_math_op[pre_op](*eccsr, pre_mask);
++
++	return 0;
+ }
+ 
+ static int spinand_casn_get_ecc_status(struct spinand_device *spinand, u8 status)
+@@ -539,19 +544,24 @@
+ 	u16 eccsr_high = 0;
+ 	u16 eccsr_low = 0;
+ 	u32 eccsr = 0;
++	int ret;
+ 
+ 	if (al->cmd) {
+-		spinand_read_adv_ecc(spinand,
++		ret = spinand_read_adv_ecc(spinand,
+ 				     spinand->advecc_low_ops, &eccsr_low,
+ 				     al->mask, al->shift,
+ 				     al->pre_op, al->pre_mask);
++		if (ret)
++			return ret;
+ 		eccsr += eccsr_low;
+ 	}
+ 	if (ah->cmd) {
+-		spinand_read_adv_ecc(spinand,
++		ret = spinand_read_adv_ecc(spinand,
+ 				     spinand->advecc_high_ops, &eccsr_high,
+ 				     ah->mask, ah->shift,
+ 				     ah->pre_op, ah->pre_mask);
++		if (ret)
++			return ret;
+ 		eccsr += eccsr_high << spinand->advecc_low_bitcnt;
+ 	}
+ 
+@@ -1133,6 +1143,15 @@
+ 		return -EINVAL;
+ 	}
+ 
++	if (!be32_to_cpu(casn->ecc_step_size) ||
++	    be32_to_cpu(casn->bytes_per_page) % be32_to_cpu(casn->ecc_step_size) ||
++	    !be32_to_cpu(casn->ecc_strength))
++		return -EINVAL;
++
++	if (casn->ecc_status_high.pre_op > 4 ||
++	    casn->ecc_status_low.pre_op > 4 || casn->advecc_post_op > 4)
++		return -EINVAL;
++
+ 	if (casn->ecc_status_high.status_nbytes > 2 ||
+ 	    casn->ecc_status_low.status_nbytes > 2) {
+ 		dev_err(dev, "[CASN] ADVECC status nbytes must be no more than 2\n");
+@@ -1146,7 +1165,7 @@
+ 			struct nand_casn *casn, unsigned int *sel)
+ {
+ 	struct udevice *dev = spinand->slave->dev;
+-	uint16_t crc = be16_to_cpu(casn->crc);
++	uint16_t crc;
+ 	uint16_t crc_compute;
+ 	int ret = 0;
+ 	int i;
+@@ -1159,6 +1178,7 @@
+ 			ret = -EINVAL;
+ 			continue;
+ 		}
++		crc = be16_to_cpu(casn[i].crc);
+ 		crc_compute = nanddev_crc16(CASN_CRC_BASE, (u8 *)(casn + i),
+ 					    SPINAND_CASN_V1_CRC_OFS);
+ 		dev_dbg(dev, "CASN COPY %d CRC read: 0x%x, compute: 0x%x\n",
+@@ -1174,7 +1194,7 @@
+ 		break;
+ 	}
+ 
+-	if (i == CASN_PAGE_V1_COPIES && ret == -EBADMSG) {
++	if (i == CASN_PAGE_V1_COPIES) {
+ 		const void *srcbufs[CASN_PAGE_V1_COPIES];
+ 		int j;
+ 
+@@ -1185,11 +1205,12 @@
+ 					  sizeof(*casn));
+ 		crc_compute = nanddev_crc16(CASN_CRC_BASE, (uint8_t *)casn,
+ 					    SPINAND_CASN_V1_CRC_OFS);
+-		if (crc_compute != crc) {
++		if (be32_to_cpu(casn->signature) != CASN_SIGNATURE ||
++		    crc_compute != be16_to_cpu(casn->crc)) {
+ 			dev_err(dev, "CASN page recovery failed, aborting\n");
+ 			return -EBADMSG;
+ 		}
+-		ret = spinand_check_casn_validity(spinand, casn + i);
++		ret = spinand_check_casn_validity(spinand, casn);
+ 		if (ret < 0)
+ 			return ret;
+ 		dev_info(dev, "CASN page recovery succeeded\n");
+@@ -1856,6 +1877,7 @@
+ 	}
+ 
+ 	if (ret < 0) {
++		spinand->use_casn = false;
+ 		dev_warn(dev, "Fallback to read ID\n");
+ 
+ 		ret = spinand_reset_op(spinand);
+@@ -1873,7 +1895,7 @@
+ 	if (nand->memorg.ntargets > 1 && !spinand->select_target) {
+ 		dev_err(dev,
+ 			"SPI NANDs with more than one die must implement ->select_target()\n");
+-		return -EINVAL;
++		ret = -EINVAL;
+ 		goto free_casn;
+ 	}
+ 
