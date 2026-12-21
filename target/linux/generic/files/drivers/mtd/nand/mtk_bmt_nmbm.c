@@ -1564,7 +1564,7 @@ static bool nmbm_map_block(struct nmbm_instance *ni, uint32_t lb)
 	}
 
 	ni->block_mapping[lb] = pb;
-	ni->mapping_blocks_top_ba--;
+	ni->mapping_blocks_top_ba = pb - 1;
 	ni->block_mapping_changed++;
 
 	nlog_info(ni, "Logic block %u mapped to physical block %u\n", lb, pb);
@@ -2215,20 +2215,34 @@ static int nmbm_attach(struct nmbm_instance *ni)
 static bool remap_block_nmbm(u16 block, u16 mapped_block, int copy_len)
 {
 	struct nmbm_instance *ni = bmtd.ni;
-	int new_block;
+	uint32_t old_top = ni->mapping_blocks_top_ba;
+	int new_block, ret;
 
-	if (block >= ni->data_block_count)
+	if (block >= ni->data_block_count || ni->protected ||
+	    ni->block_mapping[block] != mapped_block)
 		return false;
 
-	nmbm_set_block_state(ni, mapped_block, BLOCK_ST_BAD);
 	if (!nmbm_map_block(ni, block))
 		return false;
 
 	new_block = ni->block_mapping[block];
-	bbt_nand_erase(new_block);
-    if (copy_len > 0)
-		bbt_nand_copy(new_block, mapped_block, copy_len);
-	nmbm_update_info_table(ni);
+	ret = bbt_nand_erase(new_block);
+	if (!ret && copy_len > 0)
+		ret = bbt_nand_copy(new_block, mapped_block, copy_len);
+	if (ret) {
+		/* The old mapping must remain usable after a failed copy. */
+		ni->block_mapping[block] = mapped_block;
+		ni->mapping_blocks_top_ba = old_top;
+		ni->block_mapping_changed++;
+		return false;
+	}
+
+	nmbm_set_block_state(ni, mapped_block, BLOCK_ST_BAD);
+	if (!nmbm_update_info_table(ni)) {
+		/* A partially persisted table may already reference the copy. */
+		ni->protected = 1;
+		return false;
+	}
 
 	return true;
 }
