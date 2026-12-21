@@ -1,0 +1,54 @@
+Subject: [PATCH] spi: mt65xx: stop DMA before releasing buffers on timeout
+
+A timed-out SPI memory transfer skips DMA disable and can release
+the buffers while the controller is active. Reset the controller
+and drain the interrupt before unmapping DMA. Do not copy failed
+RX transfers back to the caller.
+
+---
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -168,6 +168,7 @@
+ 	u32 spi_clk_hz;
+ 	struct completion spimem_done;
+ 	bool use_spimem;
++	int irq;
+ 	struct device *dev;
+ 	dma_addr_t tx_dma;
+ 	dma_addr_t rx_dma;
+@@ -1088,8 +1089,12 @@
+ 
+ 	/* Wait for the interrupt. */
+ 	ret = mtk_spi_transfer_wait(mem, op);
+-	if (ret)
+-		goto unmap_rx_dma;
++	if (ret) {
++		/* Stop the controller before releasing the DMA mappings. */
++		mtk_spi_reset(mdata);
++		readl(mdata->base + SPI_STATUS0_REG);
++		synchronize_irq(mdata->irq);
++	}
+ 
+ 	/* spi disable dma */
+ 	reg_val = readl(mdata->base + SPI_CMD_REG);
+@@ -1098,11 +1103,10 @@
+ 		reg_val &= ~SPI_CMD_RX_DMA;
+ 	writel(reg_val, mdata->base + SPI_CMD_REG);
+ 
+-unmap_rx_dma:
+ 	if (op->data.dir == SPI_MEM_DATA_IN) {
+ 		dma_unmap_single(mdata->dev, mdata->rx_dma,
+ 				 op->data.nbytes, DMA_FROM_DEVICE);
+-		if (!IS_ALIGNED((size_t)op->data.buf.in, 4))
++		if (!ret && !IS_ALIGNED((size_t)op->data.buf.in, 4))
+ 			memcpy(op->data.buf.in, rx_tmp_buf, op->data.nbytes);
+ 	}
+ kfree_rx_tmp_buf:
+@@ -1280,6 +1284,7 @@
+ 		dev_notice(dev, "SPI dma_set_mask(%d) failed, ret:%d\n",
+ 			   addr_bits, ret);
+ 
++	mdata->irq = irq;
+ 	ret = devm_request_threaded_irq(dev, irq, mtk_spi_interrupt,
+ 					mtk_spi_interrupt_thread,
+ 					IRQF_ONESHOT, dev_name(dev), host);
