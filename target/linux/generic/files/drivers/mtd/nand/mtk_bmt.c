@@ -28,19 +28,21 @@ int bbt_nand_copy(u16 dest_blk, u16 src_blk, loff_t max_offset)
 	loff_t src = (loff_t)src_blk << bmtd.blk_shift;
 	loff_t dest = (loff_t)dest_blk << bmtd.blk_shift;
 	loff_t offset = 0;
-	uint8_t oob[64];
+	uint8_t *oob = bmtd.data_buf + bmtd.pg_size;
+	bool nmbm = bmtd.ops == &mtk_bmt_nmbm_ops;
 	int i, ret;
 
 	for (i = 0; i < pages; i++) {
 		struct mtd_oob_ops rd_ops = {
-			.mode = MTD_OPS_PLACE_OOB,
+			.mode = nmbm ? MTD_OPS_AUTO_OOB : MTD_OPS_PLACE_OOB,
 			.oobbuf = oob,
-			.ooblen = min_t(int, bmtd.mtd->oobsize / pages, sizeof(oob)),
+			.ooblen = nmbm ? min(bmtd.mtd->oobavail, bmtd.mtd->oobsize) :
+				  min_t(int, bmtd.mtd->oobsize / pages, 64),
 			.datbuf = bmtd.data_buf,
 			.len = bmtd.pg_size,
 		};
 		struct mtd_oob_ops wr_ops = {
-			.mode = MTD_OPS_PLACE_OOB,
+			.mode = rd_ops.mode,
 			.oobbuf = oob,
 			.datbuf = bmtd.data_buf,
 			.len = bmtd.pg_size,
@@ -53,14 +55,19 @@ int bbt_nand_copy(u16 dest_blk, u16 src_blk, loff_t max_offset)
 		if (ret < 0 && !mtd_is_bitflip(ret))
 			return ret;
 
-		if (!rd_ops.retlen)
-			break;
+		if (rd_ops.retlen != bmtd.pg_size ||
+		    rd_ops.oobretlen != rd_ops.ooblen)
+			return -EIO;
 
+		wr_ops.ooblen = rd_ops.oobretlen;
 		ret = bmtd._write_oob(bmtd.mtd, dest + offset, &wr_ops);
 		if (ret < 0)
 			return ret;
 
-		wr_ops.ooblen = rd_ops.oobretlen;
+		if (wr_ops.retlen != rd_ops.retlen ||
+		    wr_ops.oobretlen != rd_ops.oobretlen)
+			return -EIO;
+
 		offset += rd_ops.retlen;
 	}
 
@@ -134,27 +141,32 @@ mtk_bmt_read(struct mtd_info *mtd, loff_t from,
 		cur_ops.len = min_t(u32, mtd->erasesize - offset,
 					 ops->len - ops->retlen);
 		cur_ret = bmtd._read_oob(mtd, cur_from, &cur_ops);
-		if (cur_ret < 0)
+		if (cur_ret < 0 && !mtd_is_bitflip(cur_ret)) {
+			if (retry_count++ < 10 &&
+			    mtk_bmt_remap_block(block, cur_block, mtd->erasesize))
+				continue;
+
+			return cur_ret;
+		}
+		if (mtd_is_bitflip(cur_ret))
 			ret = cur_ret;
 		else
 			max_bitflips = max_t(int, max_bitflips, cur_ret);
-		if (cur_ret < 0 && !mtd_is_bitflip(cur_ret)) {
-			if (mtk_bmt_remap_block(block, cur_block, mtd->erasesize) &&
-				retry_count++ < 10)
-				continue;
-
-			goto out;
-		}
 
 		if (mtd->bitflip_threshold && cur_ret >= mtd->bitflip_threshold)
 			mtk_bmt_remap_block(block, cur_block, mtd->erasesize);
+
+		if (!cur_ops.retlen && !cur_ops.oobretlen)
+			return -EIO;
 
 		ops->retlen += cur_ops.retlen;
 		ops->oobretlen += cur_ops.oobretlen;
 
 		cur_ops.ooboffs = 0;
-		cur_ops.datbuf += cur_ops.retlen;
-		cur_ops.oobbuf += cur_ops.oobretlen;
+		if (cur_ops.datbuf)
+			cur_ops.datbuf += cur_ops.retlen;
+		if (cur_ops.oobbuf)
+			cur_ops.oobbuf += cur_ops.oobretlen;
 		cur_ops.ooblen -= cur_ops.oobretlen;
 
 		if (!cur_ops.len)
@@ -164,7 +176,6 @@ mtk_bmt_read(struct mtd_info *mtd, loff_t from,
 		retry_count = 0;
 	}
 
-out:
 	if (ret < 0)
 		return ret;
 
@@ -200,19 +211,24 @@ mtk_bmt_write(struct mtd_info *mtd, loff_t to,
 					 ops->len - ops->retlen);
 		ret = bmtd._write_oob(mtd, cur_to, &cur_ops);
 		if (ret < 0) {
-			if (mtk_bmt_remap_block(block, cur_block, offset) &&
-			    retry_count++ < 10)
+			if (retry_count++ < 10 &&
+			    mtk_bmt_remap_block(block, cur_block, offset))
 				continue;
 
 			return ret;
 		}
 
+		if (!cur_ops.retlen && !cur_ops.oobretlen)
+			return -EIO;
+
 		ops->retlen += cur_ops.retlen;
 		ops->oobretlen += cur_ops.oobretlen;
 
 		cur_ops.ooboffs = 0;
-		cur_ops.datbuf += cur_ops.retlen;
-		cur_ops.oobbuf += cur_ops.oobretlen;
+		if (cur_ops.datbuf)
+			cur_ops.datbuf += cur_ops.retlen;
+		if (cur_ops.oobbuf)
+			cur_ops.oobbuf += cur_ops.oobretlen;
 		cur_ops.ooblen -= cur_ops.oobretlen;
 
 		if (!cur_ops.len)
