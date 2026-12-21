@@ -1,0 +1,18 @@
+Subject: [PATCH] nmbm: consume the selected spare block
+
+Advance past the actual allocated physical block when bad blocks
+are skipped. Otherwise the next remap can allocate the same block
+and corrupt data already mapped to it.
+
+---
+--- a/lib/nmbm/nmbm-core.c
++++ b/lib/nmbm/nmbm-core.c
+@@ -1640,7 +1640,7 @@
+ 	}
+ 
+ 	ni->block_mapping[lb] = pb;
+-	ni->mapping_blocks_top_ba--;
++	ni->mapping_blocks_top_ba = pb - 1;
+ 	ni->block_mapping_changed++;
+ 
+ 	nlog_info(ni, "Logic block %u mapped to physical blcok %u\n", lb, pb);
